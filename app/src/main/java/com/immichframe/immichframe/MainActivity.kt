@@ -82,7 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var webViewUrlWithAuth = ""
     private var prefetchJob: Job? = null
     private var reconnectJob: Job? = null
-    private val reconnectRunnable = object : Runnable {
+    private val reconnectRunnable: Runnable = object : Runnable {
         override fun run() {
             if (!isOfflineFallbackActive || serverBaseUrl.isBlank()) return
             reconnectJob?.cancel()
