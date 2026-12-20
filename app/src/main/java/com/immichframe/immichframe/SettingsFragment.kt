@@ -37,6 +37,41 @@ class SettingsFragment : PreferenceFragmentCompat() {
             editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
+        // Offline cache preferences
+        val offlineCache = OfflineImageCache(requireContext().applicationContext)
+        val maxImagesPref = findPreference<EditTextPreference>("offlineCacheMaxImages")
+        val maxSizePref = findPreference<EditTextPreference>("offlineCacheMaxSizeMb")
+        val clearCachePref = findPreference<Preference>("offlineCacheClear")
+
+        maxImagesPref?.setOnBindEditTextListener { editText ->
+            editText.inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        maxSizePref?.setOnBindEditTextListener { editText ->
+            editText.inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        maxImagesPref?.summaryProvider = Preference.SummaryProvider<EditTextPreference> { pref ->
+            val v = pref.text?.toIntOrNull() ?: OfflineImageCache.DEFAULT_MAX_IMAGES
+            if (v <= 0) "Unlimited" else "$v images"
+        }
+        maxSizePref?.summaryProvider = Preference.SummaryProvider<EditTextPreference> { pref ->
+            val v = pref.text?.toIntOrNull() ?: OfflineImageCache.DEFAULT_MAX_SIZE_MB
+            if (v <= 0) "Unlimited" else "$v MB"
+        }
+        updateCacheClearSummary(clearCachePref, offlineCache)
+        clearCachePref?.setOnPreferenceClickListener {
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle("Clear Offline Cache")
+                .setMessage("Delete all cached images from this device?")
+                .setPositiveButton("Clear") { _, _ ->
+                    offlineCache.clear()
+                    updateCacheClearSummary(clearCachePref, offlineCache)
+                    Toast.makeText(requireContext(), "Offline cache cleared", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            true
+        }
+
         // Update visibility based on switches
         val useWebView = chkUseWebView?.isChecked ?: false
         chkBlurredBackground?.isVisible = !useWebView
@@ -197,6 +232,13 @@ class SettingsFragment : PreferenceFragmentCompat() {
             start = end + 1
         }
         return parts.joinToString(", ")
+    }
+
+    private fun updateCacheClearSummary(preference: Preference?, cache: OfflineImageCache) {
+        val pref = preference ?: return
+        val count = cache.getEntryCount()
+        val sizeMb = cache.getTotalSizeBytes() / (1024.0 * 1024.0)
+        pref.summary = "$count cached images (%.1f MB) — tap to clear".format(Locale.US, sizeMb)
     }
 
     private fun updateAdminSummary(preference: Preference?) {

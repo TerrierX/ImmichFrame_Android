@@ -72,8 +72,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dimOverlay: View
     private lateinit var swipeRefreshLayout: View
     private lateinit var serverSettings: Helpers.ServerSettings
-    private var retrofit: Retrofit? = null
+    private lateinit var retrofit: Retrofit
     private lateinit var apiService: Helpers.ApiService
+    private lateinit var offlineCache: OfflineImageCache
+    private var offlineCacheEnabled = true
+    private var offlineCacheMaxImages = OfflineImageCache.DEFAULT_MAX_IMAGES
+    private var offlineCacheMaxSizeMb = OfflineImageCache.DEFAULT_MAX_SIZE_MB
+    private var isOfflineFallbackActive = false
+    private var webViewUrlWithAuth = ""
+    private var prefetchJob: Job? = null
+    private var reconnectJob: Job? = null
+    private val reconnectRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!isOfflineFallbackActive || serverBaseUrl.isBlank()) return
+            reconnectJob?.cancel()
+            reconnectJob = lifecycleScope.launch {
+                val reachable = withContext(Dispatchers.IO) {
+                    Helpers.isServerReachable(serverBaseUrl)
+                }
+                if (reachable && isOfflineFallbackActive) {
+                    exitOfflineFallback()
+                } else if (isOfflineFallbackActive) {
+                    handler.postDelayed(this@MainActivity.reconnectRunnable, RECONNECT_INTERVAL_MS)
+                }
+            }
+        }
+    }
     private lateinit var rcpServer: RpcHttpServer
     private var isWeatherTimerRunning = false
     private var useWebView = true
@@ -203,6 +227,9 @@ class MainActivity : AppCompatActivity() {
             toast.show()
             nextAction()
         }
+
+        // Initialize persistent offline cache
+        offlineCache = OfflineImageCache(applicationContext)
 
         rcpServer = RpcHttpServer(
             onFrameActiveCommand = { active -> runOnUiThread { setFrameActive(active) } },
@@ -415,6 +442,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun getNextImage() {
         stopVideo()
+        if (isOfflineFallbackActive) {
+            showOfflineImage()
+            return
+        }
         val next = assetQueue.removeFirstOrNull()
         when {
             next == null -> refillAssetQueue()
@@ -516,6 +547,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun getNextRandomImage() {
+        if (isOfflineFallbackActive) {
+            showOfflineImage()
+            return
+        }
         apiService.getImageData().enqueue(object : Callback<Helpers.ImageResponse> {
             override fun onResponse(
                 call: Call<Helpers.ImageResponse>,
@@ -529,26 +564,170 @@ class MainActivity : AppCompatActivity() {
                         previousImage = currentImage
                         currentImage = imageResponse
                         showImage(imageResponse)
+                        cacheImageInBackground(imageResponse)
                     }
                 } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Failed to load image (HTTP ${response.code()})",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    if (!showOfflineImage()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Failed to load image (HTTP ${response.code()})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
 
             override fun onFailure(call: Call<Helpers.ImageResponse>, t: Throwable) {
-                t.printStackTrace()
-                Toast.makeText(
-                    this@MainActivity,
-                    "Failed to load image: ${t.localizedMessage}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (!showOfflineImage()) {
+                    t.printStackTrace()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Failed to load image: ${t.localizedMessage}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else if (!useWebView) {
+                    enterOfflineFallback()
+                }
             }
         })
     }
+
+    private fun cacheImageInBackground(imageResponse: Helpers.ImageResponse) {
+        if (!offlineCacheEnabled) return
+        val maxImages = offlineCacheMaxImages
+        val maxSizeMb = offlineCacheMaxSizeMb
+        lifecycleScope.launch(Dispatchers.IO) {
+            offlineCache.saveImage(imageResponse, maxImages, maxSizeMb)
+        }
+    }
+
+    private fun showOfflineImage(): Boolean {
+        if (!offlineCacheEnabled) return false
+        val cached = offlineCache.getRandomImage() ?: return false
+        if (isPlayingVideo) return true
+        previousImage = currentImage
+        currentImage = cached
+        showImage(cached)
+        return true
+    }
+
+    private fun startBackgroundPrefetch() {
+        stopBackgroundPrefetch()
+        if (!offlineCacheEnabled || !useWebView || isOfflineFallbackActive) return
+
+        prefetchJob = lifecycleScope.launch(Dispatchers.IO) {
+            // Fetch server settings once so offline startup/fallback has accurate display config
+            runCatching {
+                val settingsResp = apiService.getServerSettings().execute()
+                if (settingsResp.isSuccessful) {
+                    settingsResp.body()?.let { offlineCache.saveServerSettings(it) }
+                }
+            }
+
+            while (isActive && useWebView && offlineCacheEnabled && !isOfflineFallbackActive) {
+                runCatching {
+                    val imgResp = apiService.getImageData().execute()
+                    if (imgResp.isSuccessful) {
+                        imgResp.body()?.let {
+                            offlineCache.saveImage(it, offlineCacheMaxImages, offlineCacheMaxSizeMb)
+                        }
+                    }
+                }
+                delay(PREFETCH_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopBackgroundPrefetch() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+    }
+
+    private fun enterOfflineFallback() {
+        if (isOfflineFallbackActive) return
+        if (!offlineCacheEnabled || offlineCache.getEntryCount() == 0) return
+
+        Log.i("MainActivity", "Entering offline fallback mode (${offlineCache.getEntryCount()} cached images)")
+        isOfflineFallbackActive = true
+        stopBackgroundPrefetch()
+        stopVideo()
+
+        serverSettings = offlineCache.loadServerSettings() ?: defaultOfflineSettings()
+
+        webView.visibility = View.GONE
+        imageView1.visibility = View.VISIBLE
+        imageView2.visibility = View.VISIBLE
+        btnPrevious.visibility = View.VISIBLE
+        btnPause.visibility = View.VISIBLE
+        btnNext.visibility = View.VISIBLE
+
+        onSettingsLoaded()
+
+        handler.removeCallbacks(reconnectRunnable)
+        handler.postDelayed(reconnectRunnable, RECONNECT_INTERVAL_MS)
+    }
+
+    private fun exitOfflineFallback() {
+        if (!isOfflineFallbackActive) return
+        Log.i("MainActivity", "Server reachable again, exiting offline fallback mode")
+        isOfflineFallbackActive = false
+        handler.removeCallbacks(reconnectRunnable)
+        stopImageTimer()
+        stopWeatherTimer()
+
+        if (useWebView) {
+            imageView1.visibility = View.GONE
+            imageView2.visibility = View.GONE
+            btnPrevious.visibility = View.GONE
+            btnPause.visibility = View.GONE
+            btnNext.visibility = View.GONE
+            txtPhotoInfo.visibility = View.GONE
+            txtDateTime.visibility = View.GONE
+            webView.visibility = View.VISIBLE
+            if (webViewUrlWithAuth.isNotEmpty()) {
+                webView.loadUrl(webViewUrlWithAuth)
+            }
+            startBackgroundPrefetch()
+        } else {
+            getServerSettings(
+                onSuccess = { settings ->
+                    serverSettings = settings
+                    offlineCache.saveServerSettings(settings)
+                    onSettingsLoaded()
+                },
+                onFailure = {
+                    enterOfflineFallback()
+                }
+            )
+        }
+    }
+
+    private fun defaultOfflineSettings(): Helpers.ServerSettings = Helpers.ServerSettings(
+        margin = "0",
+        interval = 30,
+        transitionDuration = 1.0,
+        downloadImages = false,
+        renewImagesDuration = 0,
+        showClock = true,
+        clockFormat = "HH:mm",
+        showPhotoDate = true,
+        photoDateFormat = "dd.MM.yyyy",
+        showImageDesc = false,
+        showPeopleDesc = false,
+        showImageLocation = true,
+        imageLocationFormat = "",
+        primaryColor = "#FFFFFF",
+        secondaryColor = "#000000",
+        style = "solid",
+        baseFontSize = "medium",
+        showWeatherDescription = false,
+        unattendedMode = true,
+        imageZoom = false,
+        imageFill = false,
+        layout = "single",
+        language = "en",
+        playAudio = false
+    )
 
     private fun startImageTimer() {
         // A playing video advances the slideshow itself when it ends
@@ -674,11 +853,30 @@ class MainActivity : AppCompatActivity() {
         val authSecret = prefs.getString("authSecret", "") ?: ""
         val settingsLock = prefs.getBoolean("settingsLock", false)
         val activeTimes = prefs.getBoolean("activeTimes", false)
+        offlineCacheEnabled = prefs.getBoolean("offlineCacheEnabled", true)
+        offlineCacheMaxImages = prefs.getString("offlineCacheMaxImages", null)?.toIntOrNull()
+            ?: OfflineImageCache.DEFAULT_MAX_IMAGES
+        offlineCacheMaxSizeMb = prefs.getString("offlineCacheMaxSizeMb", null)?.toIntOrNull()
+            ?: OfflineImageCache.DEFAULT_MAX_SIZE_MB
 
         // Guard: Exit immediately if the URL hasn't been set yet
         if (savedUrl.isBlank()) {
             return
         }
+
+        isOfflineFallbackActive = false
+        handler.removeCallbacks(reconnectRunnable)
+        stopBackgroundPrefetch()
+        if (offlineCacheEnabled) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                offlineCache.enforceLimits(offlineCacheMaxImages, offlineCacheMaxSizeMb)
+            }
+        }
+
+        serverBaseUrl = if (savedUrl.endsWith("/")) savedUrl else "$savedUrl/"
+        serverAuthSecret = authSecret
+        retrofit = Helpers.createRetrofit(savedUrl, authSecret)
+        apiService = retrofit.create(Helpers.ApiService::class.java)
 
         webView.visibility = if (useWebView) View.VISIBLE else View.GONE
         imageView1.visibility = if (useWebView) View.GONE else View.VISIBLE
@@ -712,6 +910,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 savedUrl
             }
+            webViewUrlWithAuth = savedUrl
             handler.removeCallbacks(imageRunnable)
             handler.removeCallbacks(weatherRunnable)
 
@@ -741,6 +940,11 @@ class MainActivity : AppCompatActivity() {
                     // business. Reloading on them also loops: a reload cancels any request
                     // still in flight, and that cancellation is reported here as an error.
                     if (request?.isForMainFrame != true) {
+                        return
+                    }
+
+                    if (offlineCacheEnabled && offlineCache.getEntryCount() > 0) {
+                        enterOfflineFallback()
                         return
                     }
 
@@ -776,21 +980,24 @@ class MainActivity : AppCompatActivity() {
             webView.settings.domStorageEnabled = true
             loadWebViewWithRetry(savedUrl)
         } else {
-            serverBaseUrl = if (savedUrl.endsWith("/")) savedUrl else "$savedUrl/"
-            serverAuthSecret = authSecret
-            retrofit = Helpers.createRetrofit(savedUrl, authSecret)
-            apiService = retrofit!!.create(Helpers.ApiService::class.java)
             getServerSettings(
                 onSuccess = { settings ->
                     serverSettings = settings
+                    if (offlineCacheEnabled) {
+                        offlineCache.saveServerSettings(settings)
+                    }
                     onSettingsLoaded()
                 },
                 onFailure = { error ->
-                    Toast.makeText(
-                        this,
-                        "Failed to load server settings: ${error.localizedMessage}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    if (offlineCacheEnabled && offlineCache.getEntryCount() > 0) {
+                        enterOfflineFallback()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Failed to load server settings: ${error.localizedMessage}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             )
         }
@@ -844,7 +1051,7 @@ class MainActivity : AppCompatActivity() {
         if (!useWebView && !::serverSettings.isInitialized) {
             return
         }
-        if (useWebView) {
+        if (useWebView && !isOfflineFallbackActive) {
             // Simulate a key press
             webView.requestFocus()
             val event = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT)
@@ -865,7 +1072,7 @@ class MainActivity : AppCompatActivity() {
         if (!useWebView && !::serverSettings.isInitialized) {
             return
         }
-        if (useWebView) {
+        if (useWebView && !isOfflineFallbackActive) {
             // Simulate a key press
             webView.requestFocus()
             val event = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)
@@ -881,7 +1088,7 @@ class MainActivity : AppCompatActivity() {
         if (!useWebView && !::serverSettings.isInitialized) {
             return
         }
-        if (useWebView) {
+        if (useWebView && !isOfflineFallbackActive) {
             // Simulate a key press
             webView.requestFocus()
             val event = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SPACE)
@@ -1213,6 +1420,8 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         rcpServer.stop()
         stopVideo()
+        stopBackgroundPrefetch()
+        reconnectJob?.cancel()
         unregisterReceiver(screenStateReceiver)
         handler.removeCallbacksAndMessages(null)
     }
@@ -1229,6 +1438,9 @@ class MainActivity : AppCompatActivity() {
 
             if (reachable) {
                 webView.loadUrl(url)
+                startBackgroundPrefetch()
+            } else if (offlineCacheEnabled && offlineCache.getEntryCount() > 0 && attempt >= 2) {
+                enterOfflineFallback()
             } else if (attempt <= maxAttempts) {
                 Toast.makeText(
                     this@MainActivity,
@@ -1248,5 +1460,10 @@ class MainActivity : AppCompatActivity() {
                 webView.loadUrl(url)
             }
         }
+    }
+
+    companion object {
+        private const val PREFETCH_INTERVAL_MS = 30_000L
+        private const val RECONNECT_INTERVAL_MS = 30_000L
     }
 }
