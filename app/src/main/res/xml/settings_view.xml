@@ -31,6 +31,30 @@
             android:title="Lock access to these settings?" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="Offline Fallback Cache">
+        <SwitchPreferenceCompat
+            android:defaultValue="true"
+            android:key="offlineCacheEnabled"
+            android:summary="Keep showing cached images when the server is unreachable"
+            android:title="Enable Offline Cache" />
+        <EditTextPreference
+            android:defaultValue="200"
+            android:dependency="offlineCacheEnabled"
+            android:key="offlineCacheMaxImages"
+            android:summary="Maximum number of cached images (0 = unlimited)"
+            android:title="Max Cached Images" />
+        <EditTextPreference
+            android:defaultValue="150"
+            android:dependency="offlineCacheEnabled"
+            android:key="offlineCacheMaxSizeMb"
+            android:summary="Maximum cache size in MB (0 = unlimited)"
+            android:title="Max Cache Size (MB)" />
+        <Preference
+            android:dependency="offlineCacheEnabled"
+            android:key="offlineCacheClear"
+            android:title="Clear Offline Cache" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="Active Times">
         <SwitchPreferenceCompat
             android:defaultValue="false"
